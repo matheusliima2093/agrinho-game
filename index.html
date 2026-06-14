@@ -1,0 +1,1356 @@
+// ============================================================
+//  AGRINHO: A Jornada do Fazendeiro
+//  Jogo de Plataforma - Tema Concurso Agrinho
+// ============================================================
+
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const W = canvas.width;
+const H = canvas.height;
+
+// ── Utilitários ─────────────────────────────────────────────
+const rand = (a, b) => Math.random() * (b - a) + a;
+const randInt = (a, b) => Math.floor(rand(a, b + 1));
+const clamp = (v, mn, mx) => Math.max(mn, Math.min(mx, v));
+const rectOverlap = (a, b) =>
+  a.x < b.x + b.w && a.x + a.w > b.x &&
+  a.y < b.y + b.h && a.y + a.h > b.y;
+
+// ── Estado Global ────────────────────────────────────────────
+const G = {
+  phase: 0,        // 0-4 (fases 1-5)
+  lives: 3,
+  score: 0,
+  gameState: 'start', // start | phaseIntro | bossIntro | playing | gameover | victory
+  keys: {},
+  prevKeys: {},
+  tick: 0,
+  camera: { x: 0 },
+  powerIndex: 0,   // 0=Água 1=Adubo 2=Fogo
+  powerEnergy: 100,
+  powerNames: ['Água 💧', 'Adubo ⚗️', 'Fogo 🔥'],
+  powerColors: ['#2196F3', '#8BC34A', '#FF5722'],
+};
+
+// ── Definição das Fases ──────────────────────────────────────
+const PHASES = [
+  {
+    name: 'Fase 1', subtitle: 'Os Campos do Cerrado',
+    desc: 'Gafanhotos invadiram a plantação de milho. Use o poder da Água!',
+    bg: 'cerrado', boss: false,
+    enemies: ['grasshopper', 'grasshopper', 'pollution_cloud', 'grasshopper'],
+    levelWidth: 3200,
+  },
+  {
+    name: 'Fase 2', subtitle: 'A Fazenda Contaminada',
+    desc: 'Nuvens de poluição e lagartas destroem as colheitas!',
+    bg: 'farm', boss: false,
+    enemies: ['pollution_cloud', 'caterpillar', 'pollution_cloud', 'caterpillar', 'grasshopper'],
+    levelWidth: 3600,
+  },
+  {
+    name: 'Fase 3', subtitle: 'O Rio Envenenado',
+    desc: 'BOSS: Poluição Industrial avança pelo rio! Use Adubo para neutralizar!',
+    bg: 'river', boss: true,
+    bossName: 'Rei da Poluição',
+    bossDesc: 'Uma nuvem tóxica gigante envenena o rio da fazenda!',
+    enemies: ['pollution_cloud', 'pollution_cloud', 'caterpillar'],
+    levelWidth: 3200,
+  },
+  {
+    name: 'Fase 4', subtitle: 'A Floresta em Chamas',
+    desc: 'BOSS: O Gafanhoto Gigante comanda o enxame destruidor!',
+    bg: 'forest', boss: true,
+    bossName: 'Rei Gafanhoto',
+    bossDesc: 'O líder dos gafanhotos, enorme e devastador!',
+    enemies: ['grasshopper', 'grasshopper', 'caterpillar', 'pollution_cloud', 'grasshopper'],
+    levelWidth: 3800,
+  },
+  {
+    name: 'Fase 5', subtitle: 'A Batalha Final',
+    desc: 'BOSS FINAL: Dr. Poluição, o vilão que ameaça toda a agricultura!',
+    bg: 'factory', boss: true,
+    bossName: 'Dr. Poluição',
+    bossDesc: 'O chefão final! Usa todos os poderes das pragas juntos!',
+    enemies: ['pollution_cloud', 'grasshopper', 'caterpillar', 'pollution_cloud', 'caterpillar'],
+    levelWidth: 4000,
+  },
+];
+
+// ── Partículas ───────────────────────────────────────────────
+const particles = [];
+function spawnParticles(x, y, color, count = 8, speed = 3) {
+  for (let i = 0; i < count; i++) {
+    const angle = (Math.PI * 2 * i) / count + rand(-0.3, 0.3);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * rand(1, speed),
+      vy: Math.sin(angle) * rand(1, speed),
+      color, life: 1, size: rand(3, 7),
+    });
+  }
+}
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.vy += 0.1;
+    p.life -= 0.03;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+function drawParticles(camX) {
+  particles.forEach(p => {
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x - camX, p.y, p.size * p.life, 0, Math.PI * 2);
+    ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+}
+
+// ── Tiros ────────────────────────────────────────────────────
+const bullets = [];
+function spawnBullet(x, y, dir, power) {
+  const configs = [
+    { color: '#2196F3', speed: 8, size: 7, dmg: 1, trail: '#64B5F6' },  // Água
+    { color: '#8BC34A', speed: 6, size: 9, dmg: 2, trail: '#C5E1A5' },  // Adubo
+    { color: '#FF5722', speed: 10, size: 8, dmg: 3, trail: '#FFCCBC' }, // Fogo
+  ];
+  const c = configs[power];
+  bullets.push({ x, y, vx: c.speed * dir, vy: 0, power, ...c, life: 1 });
+}
+function updateBullets() {
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    b.x += b.vx; b.y += b.vy;
+    if (b.x < G.camera.x - 20 || b.x > G.camera.x + W + 20) {
+      bullets.splice(i, 1);
+    }
+  }
+}
+function drawBullets(camX) {
+  bullets.forEach(b => {
+    const sx = b.x - camX;
+    // Trail
+    ctx.globalAlpha = 0.4;
+    ctx.fillStyle = b.trail;
+    ctx.beginPath();
+    ctx.ellipse(sx - b.vx * 2, b.y, b.size * 1.5, b.size * 0.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Bullet
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = b.color;
+    ctx.beginPath();
+    ctx.arc(sx, b.y, b.size, 0, Math.PI * 2);
+    ctx.fill();
+    // Glow
+    ctx.globalAlpha = 0.5;
+    ctx.fillStyle = b.color;
+    ctx.beginPath();
+    ctx.arc(sx, b.y, b.size * 1.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  });
+}
+
+// ── Plataformas ──────────────────────────────────────────────
+let platforms = [];
+let collectibles = [];
+let enemies = [];
+let boss = null;
+
+function generateLevel(phaseData) {
+  platforms = [];
+  collectibles = [];
+  enemies = [];
+  boss = null;
+
+  const lw = phaseData.levelWidth;
+
+  // Chão
+  for (let x = 0; x < lw; x += 120) {
+    platforms.push({ x, y: H - 40, w: 120, h: 40, type: 'ground' });
+  }
+
+  // Buracos no chão (não nas fases com boss logo no início)
+  const holes = [];
+  for (let hx = 400; hx < lw - 200; hx += randInt(300, 500)) {
+    const hw = randInt(60, 110);
+    holes.push({ x: hx, w: hw });
+    // Remove plataformas de chão que colidem com buraco
+    for (let i = platforms.length - 1; i >= 0; i--) {
+      const p = platforms[i];
+      if (p.type === 'ground' && p.x + p.w > hx && p.x < hx + hw) {
+        platforms.splice(i, 1);
+      }
+    }
+  }
+
+  // Plataformas no ar
+  const platConfigs = [
+    { minY: H - 160, maxY: H - 100, wMin: 80, wMax: 160 },
+    { minY: H - 260, maxY: H - 180, wMin: 60, wMax: 120 },
+    { minY: H - 340, maxY: H - 270, wMin: 50, wMax: 100 },
+  ];
+  for (let x = 200; x < lw - 200; x += randInt(180, 280)) {
+    const tier = platConfigs[randInt(0, platConfigs.length - 1)];
+    const pw = randInt(tier.wMin, tier.wMax);
+    const py = randInt(tier.minY, tier.maxY);
+    platforms.push({ x, y: py, w: pw, h: 14, type: 'platform' });
+
+    // Collectibles em plataformas
+    if (Math.random() < 0.5) {
+      collectibles.push({
+        x: x + pw / 2 - 10, y: py - 28, w: 20, h: 20,
+        type: Math.random() < 0.6 ? 'water' : 'heart',
+        collected: false, bob: rand(0, Math.PI * 2),
+      });
+    }
+  }
+
+  // Inimigos
+  const eTypes = phaseData.enemies;
+  const segment = (lw - 400) / (eTypes.length);
+  eTypes.forEach((type, i) => {
+    const ex = 400 + segment * i + rand(50, segment - 100);
+    const ey = findGroundY(ex) - 36;
+    enemies.push(createEnemy(type, ex, ey));
+  });
+
+  // Boss (no final do level)
+  if (phaseData.boss) {
+    boss = createBoss(phaseData, lw - 300, H - 40);
+  }
+}
+
+function findGroundY(x) {
+  let best = H - 40;
+  platforms.forEach(p => {
+    if (x >= p.x && x <= p.x + p.w && p.y < best) best = p.y;
+  });
+  return best;
+}
+
+// ── Inimigos ─────────────────────────────────────────────────
+function createEnemy(type, x, y) {
+  const defs = {
+    grasshopper: {
+      w: 36, h: 32, hp: 3, maxHp: 3, speed: 1.2, jump: -8,
+      color: '#558B2F', color2: '#8BC34A', jumpTimer: 0, jumpInterval: 90,
+      score: 100, dmg: 1, type: 'grasshopper',
+    },
+    pollution_cloud: {
+      w: 48, h: 32, hp: 4, maxHp: 4, speed: 0.6, vy: 0,
+      color: '#616161', color2: '#9E9E9E', floatOffset: rand(0, Math.PI * 2),
+      score: 150, dmg: 1, type: 'pollution_cloud', floating: true,
+    },
+    caterpillar: {
+      w: 44, h: 24, hp: 5, maxHp: 5, speed: 0.5,
+      color: '#827717', color2: '#F9A825', score: 80, dmg: 1,
+      type: 'caterpillar', segments: 4,
+    },
+  };
+  const d = JSON.parse(JSON.stringify(defs[type]));
+  return { x, y: d.floating ? y - 60 : y, vx: -d.speed, vy: 0, dir: -1, ...d, hit: 0, dead: false };
+}
+
+function createBoss(phaseData, x, y) {
+  const bossDefs = {
+    'Rei da Poluição': {
+      w: 90, h: 70, hp: 30, maxHp: 30, speed: 0.8, color: '#37474F', color2: '#607D8B',
+      score: 2000, attackTimer: 0, attackInterval: 120, phase: 0,
+      bulletColor: '#76FF03', type: 'boss_pollution',
+    },
+    'Rei Gafanhoto': {
+      w: 80, h: 76, hp: 35, maxHp: 35, speed: 1.4, color: '#2E7D32', color2: '#66BB6A',
+      score: 2500, attackTimer: 0, attackInterval: 80, phase: 0,
+      bulletColor: '#FFEE58', type: 'boss_grasshopper',
+    },
+    'Dr. Poluição': {
+      w: 100, h: 90, hp: 50, maxHp: 50, speed: 1.0, color: '#212121', color2: '#B71C1C',
+      score: 5000, attackTimer: 0, attackInterval: 60, phase: 0,
+      bulletColor: '#FF1744', type: 'boss_final',
+    },
+  };
+  const key = phaseData.bossName;
+  const d = JSON.parse(JSON.stringify(bossDefs[key]));
+  return {
+    x, y: y - d.h,
+    vx: -d.speed, vy: 0,
+    dir: -1, hit: 0, dead: false,
+    name: key,
+    ...d,
+  };
+}
+
+const bossProjectiles = [];
+function bossAttack(b, playerX) {
+  const bossTypes = {
+    boss_pollution: () => {
+      // Lança nuvens tóxicas em leque
+      for (let a = -1; a <= 1; a++) {
+        bossProjectiles.push({
+          x: b.x + b.w / 2, y: b.y + b.h / 2,
+          vx: a * 2 + (playerX < b.x ? -2 : 2),
+          vy: 1 + Math.abs(a),
+          color: b.bulletColor, r: 10, dmg: 1,
+        });
+      }
+    },
+    boss_grasshopper: () => {
+      // Salta e lança projéteis
+      b.vy = -10;
+      const dx = playerX - (b.x + b.w / 2);
+      const spd = 4;
+      bossProjectiles.push({
+        x: b.x + b.w / 2, y: b.y + b.h / 2,
+        vx: (dx > 0 ? spd : -spd), vy: -2,
+        color: b.bulletColor, r: 8, dmg: 1,
+      });
+    },
+    boss_final: () => {
+      // Círculo de projéteis
+      for (let i = 0; i < 8; i++) {
+        const angle = (Math.PI * 2 * i) / 8;
+        bossProjectiles.push({
+          x: b.x + b.w / 2, y: b.y + b.h / 2,
+          vx: Math.cos(angle) * 3.5, vy: Math.sin(angle) * 3.5,
+          color: b.bulletColor, r: 9, dmg: 1,
+        });
+      }
+    },
+  };
+  (bossTypes[b.type] || bossTypes.boss_pollution)();
+}
+
+// ── Jogador ──────────────────────────────────────────────────
+const player = {
+  x: 80, y: 300,
+  w: 28, h: 38,
+  vx: 0, vy: 0,
+  dir: 1,
+  onGround: false,
+  speed: 3.5,
+  jumpPower: -11,
+  invincible: 0,
+  shootCooldown: 0,
+  animFrame: 0,
+  animTimer: 0,
+  dead: false,
+};
+
+function resetPlayer() {
+  player.x = 80; player.y = 200;
+  player.vx = 0; player.vy = 0;
+  player.onGround = false;
+  player.invincible = 60;
+  player.dead = false;
+  G.powerEnergy = 100;
+}
+
+// ── Física do Jogador ────────────────────────────────────────
+function updatePlayer() {
+  if (player.dead) return;
+  const p = player;
+
+  // Horizontal
+  let ax = 0;
+  if (G.keys['ArrowLeft'] || G.keys['a']) ax = -1;
+  if (G.keys['ArrowRight'] || G.keys['d']) ax = 1;
+  p.vx = ax * p.speed;
+  if (ax !== 0) p.dir = ax > 0 ? 1 : -1;
+
+  // Pular
+  const jumpPressed = G.keys['z'] || G.keys['Z'] || G.keys[' '];
+  const prevJump = G.prevKeys['z'] || G.prevKeys['Z'] || G.prevKeys[' '];
+  if (jumpPressed && !prevJump && p.onGround) {
+    p.vy = p.jumpPower;
+    spawnParticles(p.x + p.w / 2, p.y + p.h, '#8BC34A', 6, 2);
+  }
+
+  // Atirar
+  const shootPressed = G.keys['x'] || G.keys['X'];
+  const prevShoot = G.prevKeys['x'] || G.prevKeys['X'];
+  if (shootPressed && !prevShoot && p.shootCooldown <= 0 && G.powerEnergy >= 8) {
+    spawnBullet(p.x + (p.dir > 0 ? p.w + 4 : -4), p.y + p.h / 2, p.dir, G.powerIndex);
+    G.powerEnergy = Math.max(0, G.powerEnergy - 8);
+    p.shootCooldown = 18;
+    spawnParticles(p.x + p.w / 2, p.y + p.h / 2, G.powerColors[G.powerIndex], 4, 2);
+  }
+
+  // Trocar poder
+  if ((G.keys['1'] && !G.prevKeys['1'])) G.powerIndex = 0;
+  if ((G.keys['2'] && !G.prevKeys['2'])) G.powerIndex = 1;
+  if ((G.keys['3'] && !G.prevKeys['3'])) G.powerIndex = 2;
+
+  if (p.shootCooldown > 0) p.shootCooldown--;
+  G.powerEnergy = Math.min(100, G.powerEnergy + 0.15);
+
+  // Gravidade
+  p.vy += 0.5;
+  p.vy = clamp(p.vy, -15, 14);
+
+  p.x += p.vx;
+  p.y += p.vy;
+
+  // Limites de mapa
+  const lw = PHASES[G.phase].levelWidth;
+  if (p.x < 0) p.x = 0;
+  if (p.x + p.w > lw) p.x = lw - p.w;
+
+  // Cair no vazio
+  if (p.y > H + 50) {
+    playerHit(1, true);
+  }
+
+  // Colisão com plataformas
+  p.onGround = false;
+  platforms.forEach(pl => {
+    if (rectOverlap({ x: p.x, y: p.y, w: p.w, h: p.h }, pl)) {
+      const overlapX = Math.min(p.x + p.w, pl.x + pl.w) - Math.max(p.x, pl.x);
+      const overlapY = Math.min(p.y + p.h, pl.y + pl.h) - Math.max(p.y, pl.y);
+      if (overlapY < overlapX) {
+        if (p.y < pl.y) {
+          p.y = pl.y - p.h;
+          p.vy = 0;
+          p.onGround = true;
+        } else {
+          p.y = pl.y + pl.h;
+          p.vy = Math.abs(p.vy) * 0.2;
+        }
+      } else {
+        if (p.x < pl.x) p.x = pl.x - p.w;
+        else p.x = pl.x + pl.w;
+        p.vx = 0;
+      }
+    }
+  });
+
+  // Coleta de itens
+  for (let i = collectibles.length - 1; i >= 0; i--) {
+    const c = collectibles[i];
+    if (!c.collected && rectOverlap({ x: p.x, y: p.y, w: p.w, h: p.h }, { x: c.x, y: c.y, w: c.w, h: c.h })) {
+      c.collected = true;
+      if (c.type === 'heart') {
+        G.lives = Math.min(G.lives + 1, 5);
+      } else {
+        G.powerEnergy = Math.min(100, G.powerEnergy + 40);
+      }
+      spawnParticles(c.x + 10, c.y + 10, c.type === 'heart' ? '#f44336' : '#2196F3', 10, 3);
+    }
+  }
+
+  // Invencibilidade
+  if (p.invincible > 0) p.invincible--;
+
+  // Animação
+  p.animTimer++;
+  if (p.animTimer >= 8) { p.animTimer = 0; p.animFrame = (p.animFrame + 1) % 4; }
+}
+
+function playerHit(dmg, fell = false) {
+  if (player.invincible > 0) return;
+  if (fell) {
+    player.y = 200; player.x = Math.max(80, player.x - 100);
+    player.vy = 0; player.vx = 0;
+  }
+  G.lives -= dmg;
+  player.invincible = 90;
+  spawnParticles(player.x + player.w / 2, player.y + player.h / 2, '#f44336', 12, 4);
+  if (G.lives <= 0) {
+    G.lives = 0;
+    setTimeout(() => setGameState('gameover'), 500);
+  }
+}
+
+// ── Atualização de Inimigos ──────────────────────────────────
+function updateEnemies() {
+  const lw = PHASES[G.phase].levelWidth;
+
+  enemies.forEach(e => {
+    if (e.dead) return;
+
+    if (e.floating) {
+      // Pollution cloud flutua
+      e.floatOffset += 0.04;
+      e.y += Math.sin(e.floatOffset) * 0.5;
+      e.x += e.vx;
+      if (e.x < 80 || e.x + e.w > lw - 80) e.vx *= -1;
+
+      // Dano ao jogador
+      if (player.invincible <= 0 && rectOverlap(
+        { x: player.x, y: player.y, w: player.w, h: player.h },
+        { x: e.x, y: e.y, w: e.w, h: e.h }
+      )) playerHit(e.dmg);
+
+    } else if (e.type === 'grasshopper') {
+      // Gafanhoto pula
+      e.x += e.vx;
+      e.vy += 0.4;
+      e.y += e.vy;
+      e.jumpTimer++;
+
+      if (e.jumpTimer >= e.jumpInterval) {
+        e.vy = e.jump;
+        e.jumpTimer = 0;
+        // Direciona para o jogador
+        e.vx = player.x < e.x ? -Math.abs(e.speed) : Math.abs(e.speed);
+        e.dir = e.vx > 0 ? 1 : -1;
+        spawnParticles(e.x + e.w / 2, e.y + e.h, '#8BC34A', 4, 2);
+      }
+
+      // Chão
+      platforms.forEach(pl => {
+        if (rectOverlap({ x: e.x, y: e.y, w: e.w, h: e.h }, pl)) {
+          if (e.vy > 0 && e.y + e.h < pl.y + pl.h) {
+            e.y = pl.y - e.h; e.vy = 0;
+          }
+        }
+      });
+      if (e.y > H - 40 - e.h) { e.y = H - 40 - e.h; e.vy = 0; }
+
+      // Limite
+      if (e.x < 50 || e.x + e.w > lw - 50) e.vx *= -1;
+
+      if (player.invincible <= 0 && rectOverlap(
+        { x: player.x, y: player.y, w: player.w, h: player.h },
+        { x: e.x, y: e.y, w: e.w, h: e.h }
+      )) playerHit(e.dmg);
+
+    } else if (e.type === 'caterpillar') {
+      // Lagarta rasteja
+      e.x += e.vx;
+      e.vy += 0.4;
+      e.y += e.vy;
+
+      platforms.forEach(pl => {
+        if (rectOverlap({ x: e.x, y: e.y, w: e.w, h: e.h }, pl)) {
+          if (e.vy > 0 && e.y + e.h < pl.y + pl.h) {
+            e.y = pl.y - e.h; e.vy = 0;
+          }
+        }
+      });
+      if (e.y > H - 40 - e.h) { e.y = H - 40 - e.h; e.vy = 0; }
+      if (e.x < 50 || e.x + e.w > lw - 50) e.vx *= -1;
+      e.dir = e.vx > 0 ? 1 : -1;
+
+      if (player.invincible <= 0 && rectOverlap(
+        { x: player.x, y: player.y, w: player.w, h: player.h },
+        { x: e.x, y: e.y, w: e.w, h: e.h }
+      )) playerHit(e.dmg);
+    }
+
+    // Colisão com tiros
+    for (let i = bullets.length - 1; i >= 0; i--) {
+      const b = bullets[i];
+      if (rectOverlap({ x: b.x - b.size, y: b.y - b.size, w: b.size * 2, h: b.size * 2 },
+        { x: e.x, y: e.y, w: e.w, h: e.h })) {
+        e.hp -= b.dmg;
+        e.hit = 12;
+        spawnParticles(b.x, b.y, b.color, 6, 3);
+        bullets.splice(i, 1);
+        if (e.hp <= 0) {
+          e.dead = true;
+          G.score += e.score;
+          spawnParticles(e.x + e.w / 2, e.y + e.h / 2, '#FFD700', 14, 5);
+        }
+        break;
+      }
+    }
+    if (e.hit > 0) e.hit--;
+  });
+
+  // Remove mortos (com delay visual)
+  for (let i = enemies.length - 1; i >= 0; i--) {
+    if (enemies[i].dead && enemies[i].hit <= 0) enemies.splice(i, 1);
+  }
+}
+
+// ── Boss ─────────────────────────────────────────────────────
+function updateBoss() {
+  if (!boss || boss.dead) return;
+  const b = boss;
+  const lw = PHASES[G.phase].levelWidth;
+  const px = player.x + player.w / 2;
+
+  // Fase do boss muda com HP
+  b.phase = b.hp < b.maxHp * 0.33 ? 2 : b.hp < b.maxHp * 0.66 ? 1 : 0;
+
+  // Movimento
+  const bspeed = b.speed * (1 + b.phase * 0.4);
+  if (px < b.x + b.w / 2 - 40) { b.vx = -bspeed; b.dir = -1; }
+  else if (px > b.x + b.w / 2 + 40) { b.vx = bspeed; b.dir = 1; }
+  else b.vx = 0;
+
+  b.x += b.vx;
+  b.vy += 0.45;
+  b.y += b.vy;
+
+  // Chão
+  if (b.y + b.h > H - 40) { b.y = H - 40 - b.h; b.vy = 0; }
+
+  // Limite
+  if (b.x < lw - 600) b.x = lw - 600;
+  if (b.x + b.w > lw - 20) b.x = lw - 20 - b.w;
+
+  // Ataque
+  b.attackTimer++;
+  const interval = Math.max(30, b.attackInterval - b.phase * 20);
+  if (b.attackTimer >= interval) {
+    b.attackTimer = 0;
+    bossAttack(b, px);
+  }
+
+  // Colisão jogador com boss
+  if (player.invincible <= 0 && rectOverlap(
+    { x: player.x, y: player.y, w: player.w, h: player.h },
+    { x: b.x, y: b.y, w: b.w, h: b.h }
+  )) playerHit(1);
+
+  // Projéteis do boss vs jogador
+  for (let i = bossProjectiles.length - 1; i >= 0; i--) {
+    const bp = bossProjectiles[i];
+    bp.x += bp.vx; bp.y += bp.vy;
+    bp.vy += 0.1;
+    if (bp.y > H + 50 || bp.x < G.camera.x - 100 || bp.x > G.camera.x + W + 100) {
+      bossProjectiles.splice(i, 1);
+      continue;
+    }
+    if (player.invincible <= 0 && rectOverlap(
+      { x: player.x, y: player.y, w: player.w, h: player.h },
+      { x: bp.x - bp.r, y: bp.y - bp.r, w: bp.r * 2, h: bp.r * 2 }
+    )) {
+      playerHit(bp.dmg);
+      spawnParticles(bp.x, bp.y, bp.color, 6, 3);
+      bossProjectiles.splice(i, 1);
+    }
+  }
+
+  // Tiros vs boss
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const bu = bullets[i];
+    if (rectOverlap(
+      { x: bu.x - bu.size, y: bu.y - bu.size, w: bu.size * 2, h: bu.size * 2 },
+      { x: b.x, y: b.y, w: b.w, h: b.h }
+    )) {
+      b.hp -= bu.dmg;
+      b.hit = 15;
+      spawnParticles(bu.x, bu.y, bu.color, 8, 4);
+      bullets.splice(i, 1);
+      if (b.hp <= 0) {
+        b.dead = true;
+        G.score += b.score;
+        spawnParticles(b.x + b.w / 2, b.y + b.h / 2, '#FFD700', 30, 8);
+        setTimeout(() => {
+          bossProjectiles.length = 0;
+          if (G.phase >= PHASES.length - 1) {
+            setGameState('victory');
+          } else {
+            G.phase++;
+            startPhase();
+          }
+        }, 1200);
+      }
+      break;
+    }
+  }
+  if (b.hit > 0) b.hit--;
+}
+
+// ── Projéteis do Boss ────────────────────────────────────────
+function drawBossProjectiles(camX) {
+  bossProjectiles.forEach(bp => {
+    const sx = bp.x - camX;
+    ctx.globalAlpha = 0.8;
+    ctx.fillStyle = bp.color;
+    ctx.beginPath();
+    ctx.arc(sx, bp.y, bp.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 0.3;
+    ctx.beginPath();
+    ctx.arc(sx, bp.y, bp.r * 1.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  });
+}
+
+// ── Câmera ───────────────────────────────────────────────────
+function updateCamera() {
+  const lw = PHASES[G.phase].levelWidth;
+  const target = player.x - W / 3;
+  G.camera.x += (target - G.camera.x) * 0.1;
+  G.camera.x = clamp(G.camera.x, 0, lw - W);
+}
+
+// ── Verificar fim de fase ─────────────────────────────────────
+function checkPhaseEnd() {
+  const phData = PHASES[G.phase];
+  const allDead = enemies.filter(e => !e.dead).length === 0;
+  const bossDefeated = !phData.boss || (boss && boss.dead) || !boss;
+
+  // Se não há boss: avança quando todos os inimigos morreram
+  if (!phData.boss && allDead && enemies.length === 0 && G.gameState === 'playing') {
+    // Garante que spawnou os inimigos antes de checar
+    if (G.tick > 120) {
+      if (G.phase >= PHASES.length - 1) {
+        setGameState('victory');
+      } else {
+        G.phase++;
+        startPhase();
+      }
+    }
+  }
+}
+
+// ── Renders de Fundo ─────────────────────────────────────────
+const bgRenderers = {
+  cerrado(camX) {
+    // Gradiente céu
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#87CEEB'); sky.addColorStop(1, '#E8F5E9');
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+    // Sol
+    ctx.fillStyle = '#FFF176';
+    ctx.beginPath(); ctx.arc(680, 70, 38, 0, Math.PI * 2); ctx.fill();
+    // Nuvens
+    drawCloud(camX, 100, 80, 40);
+    drawCloud(camX, 400, 120, 50);
+    drawCloud(camX, 700, 90, 35);
+    // Árvores do cerrado
+    for (let x = 150; x < PHASES[G.phase].levelWidth; x += 180) {
+      drawTree(x - camX, H - 40, '#4E342E', '#388E3C', 20, 50, 30);
+    }
+  },
+  farm(camX) {
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#B3E5FC'); sky.addColorStop(1, '#DCEDC8');
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+    // Celeiro ao fundo
+    const bx = 1200 - camX;
+    if (bx > -200 && bx < W + 200) drawBarn(bx, H - 180);
+    // Plantações
+    for (let x = 100; x < PHASES[G.phase].levelWidth; x += 60) {
+      drawCrop(x - camX, H - 42);
+    }
+  },
+  river(camX) {
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#78909C'); sky.addColorStop(1, '#CFD8DC');
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+    // Rio
+    ctx.fillStyle = '#0288D1';
+    ctx.fillRect(0, H - 100, W, 60);
+    ctx.fillStyle = '#29B6F6';
+    for (let x = -camX % 80; x < W; x += 80) {
+      ctx.fillRect(x, H - 95, 40, 5);
+    }
+    // Lixo no rio
+    ctx.fillStyle = '#795548';
+    for (let x = 50; x < PHASES[G.phase].levelWidth; x += 200) {
+      const rx = x - camX;
+      ctx.fillRect(rx, H - 80, 18, 18);
+    }
+  },
+  forest(camX) {
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#FF7043'); sky.addColorStop(0.5, '#FFA726'); sky.addColorStop(1, '#FFCC02');
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+    // Árvores queimando
+    for (let x = 120; x < PHASES[G.phase].levelWidth; x += 100) {
+      drawBurningTree(x - camX, H - 40);
+    }
+  },
+  factory(camX) {
+    const sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, '#212121'); sky.addColorStop(1, '#424242');
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+    // Fábricas
+    for (let x = 300; x < PHASES[G.phase].levelWidth; x += 350) {
+      drawFactory(x - camX, H - 40);
+    }
+    // Fumaça
+    ctx.fillStyle = '#616161';
+    for (let x = 350; x < PHASES[G.phase].levelWidth; x += 350) {
+      for (let s = 0; s < 3; s++) {
+        const sx = x - camX + s * 10;
+        const sy = H - 160 - s * 30 - ((G.tick + s * 20) % 60);
+        ctx.globalAlpha = 0.3 - s * 0.08;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 15 + s * 5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
+  },
+};
+
+function drawCloud(camX, x, y, r) {
+  const sx = (x - camX * 0.3) % (W + 200) - 100;
+  ctx.fillStyle = '#ffffffcc';
+  ctx.beginPath();
+  ctx.arc(sx, y, r, 0, Math.PI * 2);
+  ctx.arc(sx + r * 0.8, y - r * 0.3, r * 0.7, 0, Math.PI * 2);
+  ctx.arc(sx - r * 0.8, y, r * 0.6, 0, Math.PI * 2);
+  ctx.fill();
+}
+function drawTree(x, groundY, trunk, leaves, tw, th, lw) {
+  ctx.fillStyle = trunk;
+  ctx.fillRect(x - tw / 2, groundY - th, tw, th);
+  ctx.fillStyle = leaves;
+  ctx.beginPath();
+  ctx.arc(x, groundY - th - lw * 0.6, lw, 0, Math.PI * 2);
+  ctx.fill();
+}
+function drawCrop(x, groundY) {
+  ctx.fillStyle = '#558B2F';
+  ctx.fillRect(x, groundY - 20, 4, 20);
+  ctx.fillStyle = '#8BC34A';
+  ctx.beginPath();
+  ctx.ellipse(x + 2, groundY - 22, 8, 5, -0.3, 0, Math.PI * 2);
+  ctx.fill();
+}
+function drawBarn(x, y) {
+  ctx.fillStyle = '#8B0000';
+  ctx.fillRect(x, y, 100, 80);
+  ctx.fillStyle = '#B71C1C';
+  ctx.beginPath();
+  ctx.moveTo(x - 10, y); ctx.lineTo(x + 50, y - 40); ctx.lineTo(x + 110, y);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#5D4037';
+  ctx.fillRect(x + 35, y + 40, 30, 40);
+}
+function drawBurningTree(x, groundY) {
+  ctx.fillStyle = '#3E2723';
+  ctx.fillRect(x - 8, groundY - 70, 16, 70);
+  const flameColors = ['#FF6D00', '#FF3D00', '#FFEB3B'];
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = flameColors[i];
+    ctx.globalAlpha = 0.7;
+    ctx.beginPath();
+    const fy = groundY - 70 - i * 15 + Math.sin(G.tick * 0.1 + i) * 5;
+    ctx.arc(x + (i - 1) * 10, fy, 18 - i * 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+function drawFactory(x, groundY) {
+  ctx.fillStyle = '#37474F';
+  ctx.fillRect(x, groundY - 120, 80, 120);
+  ctx.fillStyle = '#263238';
+  ctx.fillRect(x + 15, groundY - 150, 20, 30);
+  ctx.fillRect(x + 45, groundY - 170, 20, 50);
+  ctx.fillStyle = '#B0BEC5';
+  for (let wy = groundY - 100; wy < groundY - 20; wy += 30) {
+    ctx.fillRect(x + 10, wy, 20, 15);
+    ctx.fillRect(x + 50, wy, 20, 15);
+  }
+}
+
+// ── Renders das Plataformas ───────────────────────────────────
+function drawPlatforms(camX) {
+  const bgName = PHASES[G.phase].bg;
+  const groundColors = {
+    cerrado: ['#6D4C41', '#795548'],
+    farm: ['#5D4037', '#4CAF50'],
+    river: ['#455A64', '#607D8B'],
+    forest: ['#4E342E', '#3E2723'],
+    factory: ['#212121', '#424242'],
+  };
+  const [gc1, gc2] = groundColors[bgName] || ['#4CAF50', '#388E3C'];
+
+  platforms.forEach(p => {
+    const sx = p.x - camX;
+    if (sx + p.w < 0 || sx > W) return;
+    if (p.type === 'ground') {
+      ctx.fillStyle = gc1;
+      ctx.fillRect(sx, p.y, p.w, p.h);
+      ctx.fillStyle = gc2;
+      ctx.fillRect(sx, p.y, p.w, 6);
+      // Textura grama
+      if (bgName === 'cerrado' || bgName === 'farm') {
+        ctx.fillStyle = '#66BB6A';
+        for (let gx = sx; gx < sx + p.w; gx += 8) {
+          ctx.fillRect(gx, p.y + 1, 3, 5);
+        }
+      }
+    } else {
+      ctx.fillStyle = '#6D4C41';
+      ctx.fillRect(sx, p.y, p.w, p.h);
+      ctx.fillStyle = '#8D6E63';
+      ctx.fillRect(sx, p.y, p.w, 4);
+    }
+  });
+}
+
+// ── Render dos Itens ─────────────────────────────────────────
+function drawCollectibles(camX) {
+  collectibles.forEach(c => {
+    if (c.collected) return;
+    c.bob += 0.07;
+    const sx = c.x - camX;
+    const sy = c.y + Math.sin(c.bob) * 4;
+    if (c.type === 'heart') {
+      ctx.fillStyle = '#f44336';
+      drawHeart(sx + 10, sy + 10, 10);
+    } else {
+      ctx.fillStyle = '#2196F3';
+      ctx.globalAlpha = 0.8;
+      ctx.beginPath();
+      ctx.arc(sx + 10, sy + 10, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '12px sans-serif';
+      ctx.fillText('💧', sx + 3, sy + 15);
+    }
+  });
+}
+
+function drawHeart(cx, cy, r) {
+  ctx.beginPath();
+  ctx.moveTo(cx, cy + r * 0.3);
+  ctx.bezierCurveTo(cx, cy - r * 0.3, cx - r * 1.2, cy - r * 0.3, cx - r * 1.2, cy + r * 0.2);
+  ctx.bezierCurveTo(cx - r * 1.2, cy + r, cx, cy + r * 1.4, cx, cy + r * 1.8);
+  ctx.bezierCurveTo(cx, cy + r * 1.4, cx + r * 1.2, cy + r, cx + r * 1.2, cy + r * 0.2);
+  ctx.bezierCurveTo(cx + r * 1.2, cy - r * 0.3, cx, cy - r * 0.3, cx, cy + r * 0.3);
+  ctx.closePath();
+  ctx.fill();
+}
+
+// ── Render dos Inimigos ───────────────────────────────────────
+function drawEnemies(camX) {
+  enemies.forEach(e => {
+    if (e.dead) return;
+    const sx = e.x - camX;
+    if (sx + e.w < -20 || sx > W + 20) return;
+
+    ctx.save();
+    if (e.hit > 0) {
+      ctx.globalAlpha = 0.5 + (e.hit % 4 < 2 ? 0.5 : 0);
+    }
+
+    if (e.type === 'grasshopper') drawGrasshopper(sx, e.y, e.w, e.h, e.dir, e.color, e.color2);
+    else if (e.type === 'pollution_cloud') drawPollutionCloud(sx, e.y, e.w, e.h, e.color, e.color2);
+    else if (e.type === 'caterpillar') drawCaterpillar(sx, e.y, e.w, e.h, e.color, e.color2, e.segments);
+
+    ctx.restore();
+    drawEnemyHpBar(sx, e.y - 10, e.w, e.hp, e.maxHp);
+  });
+}
+
+function drawGrasshopper(x, y, w, h, dir, c1, c2) {
+  // Corpo
+  ctx.fillStyle = c1;
+  ctx.fillRect(x + (dir > 0 ? 4 : 0), y + 6, w - 4, h - 14);
+  // Cabeça
+  ctx.fillStyle = c2;
+  ctx.fillRect(x + (dir > 0 ? w - 10 : 4), y, 10, 14);
+  // Olho
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(x + (dir > 0 ? w - 6 : 6), y + 2, 5, 5);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(x + (dir > 0 ? w - 4 : 7), y + 3, 2, 3);
+  // Pernas
+  ctx.strokeStyle = c1; ctx.lineWidth = 2;
+  for (let i = 0; i < 3; i++) {
+    const lx = x + 6 + i * 8;
+    ctx.beginPath();
+    ctx.moveTo(lx, y + h - 10);
+    ctx.lineTo(lx + (dir > 0 ? -4 : 4), y + h - 2);
+    ctx.stroke();
+  }
+  // Antena
+  ctx.strokeStyle = c2; ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(x + (dir > 0 ? w - 8 : 8), y);
+  ctx.lineTo(x + (dir > 0 ? w : 2), y - 10);
+  ctx.stroke();
+}
+
+function drawPollutionCloud(x, y, w, h, c1, c2) {
+  const t = G.tick;
+  ctx.globalAlpha = 0.85;
+  ctx.fillStyle = c1;
+  ctx.beginPath();
+  ctx.arc(x + w / 2, y + h / 2, w / 2, 0, Math.PI * 2);
+  ctx.arc(x + w * 0.7, y + h * 0.4, w * 0.35, 0, Math.PI * 2);
+  ctx.arc(x + w * 0.3, y + h * 0.5, w * 0.3, 0, Math.PI * 2);
+  ctx.fill();
+  // Símbolo tóxico
+  ctx.fillStyle = '#F9A825';
+  ctx.font = `${Math.floor(h * 0.5)}px sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.fillText('☠', x + w / 2, y + h * 0.7);
+  ctx.textAlign = 'left';
+  ctx.globalAlpha = 1;
+}
+
+function drawCaterpillar(x, y, w, h, c1, c2, segs) {
+  const segW = w / segs;
+  for (let i = 0; i < segs; i++) {
+    ctx.fillStyle = i % 2 === 0 ? c1 : c2;
+    ctx.beginPath();
+    ctx.arc(x + segW * i + segW / 2, y + h / 2, segW * 0.55, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Olhos
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(x + w - 10, y, 8, 6);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(x + w - 8, y + 1, 3, 4);
+}
+
+function drawEnemyHpBar(x, y, w, hp, maxHp) {
+  if (hp === maxHp) return;
+  const ratio = hp / maxHp;
+  ctx.fillStyle = '#333';
+  ctx.fillRect(x, y, w, 4);
+  ctx.fillStyle = ratio > 0.5 ? '#4CAF50' : ratio > 0.25 ? '#FF9800' : '#f44336';
+  ctx.fillRect(x, y, w * ratio, 4);
+}
+
+// ── Render do Boss ────────────────────────────────────────────
+function drawBoss(camX) {
+  if (!boss || boss.dead) return;
+  const b = boss;
+  const sx = b.x - camX;
+
+  ctx.save();
+  if (b.hit > 0) {
+    ctx.filter = 'brightness(3)';
+  }
+
+  if (b.type === 'boss_pollution') drawBossPollution(sx, b.y, b.w, b.h, b.phase);
+  else if (b.type === 'boss_grasshopper') drawBossGrasshopper(sx, b.y, b.w, b.h, b.phase, b.dir);
+  else if (b.type === 'boss_final') drawBossFinal(sx, b.y, b.w, b.h, b.phase);
+
+  ctx.restore();
+
+  // HP Bar do boss
+  const bpct = b.hp / b.maxHp;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(10, 38, W - 20, 12);
+  ctx.fillStyle = bpct > 0.5 ? '#f44336' : bpct > 0.25 ? '#FF5722' : '#FF1744';
+  ctx.fillRect(10, 38, (W - 20) * bpct, 12);
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 1;
+  ctx.strokeRect(10, 38, W - 20, 12);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 9px Courier New'; ctx.textAlign = 'center';
+  ctx.fillText(`${b.name} — ${b.hp}/${b.maxHp}`, W / 2, 48);
+  ctx.textAlign = 'left';
+}
+
+function drawBossPollution(x, y, w, h, phase) {
+  const colors = ['#546E7A', '#37474F', '#263238'];
+  ctx.globalAlpha = 0.9;
+  ctx.fillStyle = colors[phase];
+  ctx.beginPath();
+  ctx.arc(x + w / 2, y + h / 2, w / 2, 0, Math.PI * 2);
+  ctx.arc(x + w * 0.75, y + h * 0.35, w * 0.4, 0, Math.PI * 2);
+  ctx.arc(x + w * 0.25, y + h * 0.45, w * 0.38, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#FFEB3B';
+  ctx.font = `${Math.floor(h * 0.55)}px sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.fillText('☣', x + w / 2, y + h * 0.75);
+  ctx.textAlign = 'left';
+  ctx.globalAlpha = 1;
+}
+
+function drawBossGrasshopper(x, y, w, h, phase, dir) {
+  const green = ['#2E7D32', '#1B5E20', '#004D40'][phase];
+  const light = ['#66BB6A', '#388E3C', '#00695C'][phase];
+  ctx.fillStyle = green;
+  ctx.fillRect(x + 6, y + 10, w - 12, h - 20);
+  ctx.fillStyle = light;
+  ctx.fillRect(x + (dir > 0 ? w - 22 : 6), y, 22, 24);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(x + (dir > 0 ? w - 16 : 8), y + 4, 10, 8);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(x + (dir > 0 ? w - 12 : 10), y + 6, 5, 6);
+  // Pernas grandes
+  ctx.strokeStyle = green; ctx.lineWidth = 3;
+  for (let i = 0; i < 3; i++) {
+    const lx = x + 12 + i * 16;
+    ctx.beginPath(); ctx.moveTo(lx, y + h - 16); ctx.lineTo(lx - 10, y + h + 8); ctx.stroke();
+  }
+}
+
+function drawBossFinal(x, y, w, h, phase) {
+  const dark = ['#1A237E', '#880E4F', '#B71C1C'][phase];
+  const accent = ['#3F51B5', '#E91E63', '#f44336'][phase];
+  ctx.fillStyle = dark;
+  ctx.fillRect(x + 8, y + 12, w - 16, h - 20);
+  ctx.fillStyle = accent;
+  ctx.fillRect(x, y, w, 22);
+  // Olhos brilhantes
+  ctx.fillStyle = '#FFEB3B';
+  ctx.beginPath(); ctx.arc(x + w * 0.3, y + 11, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + w * 0.7, y + 11, 8, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#000';
+  ctx.beginPath(); ctx.arc(x + w * 0.3, y + 11, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + w * 0.7, y + 11, 4, 0, Math.PI * 2); ctx.fill();
+  // Braços
+  ctx.strokeStyle = accent; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(x + 8, y + 40); ctx.lineTo(x - 16, y + 60); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x + w - 8, y + 40); ctx.lineTo(x + w + 16, y + 60); ctx.stroke();
+}
+
+// ── Render do Jogador (Fazendeiro) ───────────────────────────
+function drawPlayer(camX) {
+  const p = player;
+  const sx = p.x - camX;
+  if (p.invincible > 0 && Math.floor(G.tick / 4) % 2 === 0) return;
+
+  ctx.save();
+  ctx.scale(p.dir, 1);
+  const rx = p.dir > 0 ? sx : -(sx + p.w);
+
+  // Sombra
+  ctx.globalAlpha = 0.2;
+  ctx.fillStyle = '#000';
+  ctx.beginPath();
+  ctx.ellipse(rx + p.w / 2, p.y + p.h, p.w / 2, 5, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // Pernas (animação)
+  const legSwing = p.onGround ? Math.sin(G.tick * 0.3) * 6 : 0;
+  ctx.fillStyle = '#1565C0';
+  ctx.fillRect(rx + 4, p.y + p.h - 16, 9, 16);
+  ctx.fillRect(rx + p.w - 13, p.y + p.h - 16, 9, 16);
+  // Botas
+  ctx.fillStyle = '#3E2723';
+  ctx.fillRect(rx + 3, p.y + p.h - 6, 11, 6);
+  ctx.fillRect(rx + p.w - 14, p.y + p.h - 6, 11, 6);
+
+  // Corpo (camisa xadrez)
+  ctx.fillStyle = '#E53935';
+  ctx.fillRect(rx + 2, p.y + 12, p.w - 4, p.h - 28);
+  // Listras da camisa
+  ctx.fillStyle = '#C62828';
+  for (let stripe = rx + 2; stripe < rx + p.w - 4; stripe += 6) {
+    ctx.fillRect(stripe, p.y + 12, 3, p.h - 28);
+  }
+  // Suspensório
+  ctx.fillStyle = '#795548';
+  ctx.fillRect(rx + 6, p.y + 12, 3, 16);
+  ctx.fillRect(rx + p.w - 9, p.y + 12, 3, 16);
+
+  // Cabeça
+  ctx.fillStyle = '#FFCC80';
+  ctx.fillRect(rx + 5, p.y, p.w - 10, 14);
+  // Chapéu de palha
+  ctx.fillStyle = '#F9A825';
+  ctx.fillRect(rx + 1, p.y - 8, p.w - 2, 6);
+  ctx.fillRect(rx + 5, p.y - 14, p.w - 10, 8);
+  ctx.fillStyle = '#F57F17';
+  ctx.fillRect(rx + 1, p.y - 8, p.w - 2, 2);
+  // Olho
+  ctx.fillStyle = '#000';
+  ctx.fillRect(rx + p.w - 11, p.y + 3, 3, 3);
+  // Bigode
+  ctx.fillStyle = '#795548';
+  ctx.fillRect(rx + p.w - 13, p.y + 8, 8, 2);
+
+  // Braços
+  const armY = p.y + 16;
+  ctx.fillStyle = '#E53935';
+  ctx.fillRect(rx - 4, armY, 6, 12);
+  ctx.fillRect(rx + p.w - 2, armY, 6, 12);
+  // Mão segurando ferramenta
+  ctx.fillStyle = '#FFCC80';
+  ctx.fillRect(rx + p.w - 2, armY + 11, 6, 5);
+  // Ferramenta / enxada
+  ctx.fillStyle = '#795548';
+  ctx.fillRect(rx + p.w + 3, armY + 5, 3, 20);
+  ctx.fillStyle = '#9E9E9E';
+  ctx.fillRect(rx + p.w, armY + 4, 8, 4);
+
+  // Efeito de poder ativo
+  if (p.shootCooldown > 0) {
+    ctx.globalAlpha = 0.6;
+    ctx.fillStyle = G.powerColors[G.powerIndex];
+    ctx.beginPath();
+    ctx.arc(rx + p.w + 5, armY + 5, 8 + p.shootCooldown, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+// ── HUD ──────────────────────────────────────────────────────
+function updateHUD() {
+  document.getElementById('lives-display').textContent = '❤️ x' + G.lives;
+  document.getElementById('score-display').textContent = 'Pontos: ' + G.score;
+  document.getElementById('phase-display').textContent = PHASES[G.phase].name;
+  document.getElementById('power-name').textContent = G.powerNames[G.powerIndex];
+  document.getElementById('power-bar').style.width = G.powerEnergy + '%';
+  document.getElementById('power-bar').style.background =
+    `linear-gradient(to right, ${G.powerColors[G.powerIndex]}, ${G.powerColors[G.powerIndex]}88)`;
+}
+
+// ── Estado do Jogo ────────────────────────────────────────────
+function setGameState(state) {
+  G.gameState = state;
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+
+  if (state === 'start') document.getElementById('screen-start').classList.add('active');
+  else if (state === 'phaseIntro') {
+    const ph = PHASES[G.phase];
+    document.getElementById('phase-title').textContent = ph.name;
+    document.getElementById('phase-subtitle').textContent = ph.subtitle;
+    document.getElementById('phase-desc').textContent = ph.desc;
+    document.getElementById('screen-phase').classList.add('active');
+  }
+  else if (state === 'bossIntro') {
+    const ph = PHASES[G.phase];
+    document.getElementById('boss-name-title').textContent = ph.bossName;
+    document.getElementById('boss-desc-text').textContent = ph.bossDesc;
+    document.getElementById('screen-boss').classList.add('active');
+  }
+  else if (state === 'gameover') {
+    document.getElementById('final-score-text').textContent = 'Pontos: ' + G.score;
+    document.getElementById('screen-gameover').classList.add('active');
+  }
+  else if (state === 'victory') {
+    document.getElementById('victory-score').textContent = 'Pontuação Final: ' + G.score;
+    document.getElementById('screen-victory').classList.add('active');
+  }
+}
+
+function startPhase() {
+  const ph = PHASES[G.phase];
+  if (ph.boss) {
+    setGameState('bossIntro');
+  } else {
+    setGameState('phaseIntro');
+  }
+}
+
+function beginPlaying() {
+  generateLevel(PHASES[G.phase]);
+  resetPlayer();
+  G.camera.x = 0;
+  G.tick = 0;
+  bossProjectiles.length = 0;
+  bullets.length = 0;
+  particles.length = 0;
+  G.gameState = 'playing';
+  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+}
+
+function restartGame() {
+  G.phase = 0;
+  G.lives = 3;
+  G.score = 0;
+  G.powerIndex = 0;
+  G.powerEnergy = 100;
+  setGameState('phaseIntro');
+}
+
+// ── Game Loop ─────────────────────────────────────────────────
+function gameLoop() {
+  ctx.clearRect(0, 0, W, H);
+
+  if (G.gameState === 'playing') {
+    G.tick++;
+    const ph = PHASES[G.phase];
+    const bg = bgRenderers[ph.bg] || bgRenderers.cerrado;
+    bg(G.camera.x);
+    drawPlatforms(G.camera.x);
+    drawCollectibles(G.camera.x);
+    updateBullets();
+    drawBullets(G.camera.x);
+    updateEnemies();
+    drawEnemies(G.camera.x);
+    updateBoss();
+    drawBoss(G.camera.x);
+    drawBossProjectiles(G.camera.x);
+    updatePlayer();
+    drawPlayer(G.camera.x);
+    updateParticles();
+    drawParticles(G.camera.x);
+    updateCamera();
+    updateHUD();
+    checkPhaseEnd();
+
+    // Sinalização de chegada perto do boss
+    if (ph.boss && boss && !boss.dead) {
+      const bsx = boss.x - G.camera.x;
+      if (bsx < W + 400 && bsx > -100) {
+        ctx.fillStyle = '#FF5722';
+        ctx.globalAlpha = 0.08 + 0.04 * Math.sin(G.tick * 0.1);
+        ctx.fillRect(0, 0, W, H);
+        ctx.globalAlpha = 1;
+      }
+    }
+
+    // Fim da fase sem boss (todos inimigos mortos)
+    if (!ph.boss && enemies.length === 0 && G.tick > 200) {
+      // Exibe mensagem de avanço
+      ctx.fillStyle = '#FFD700';
+      ctx.font = 'bold 22px Courier New';
+      ctx.textAlign = 'center';
+      ctx.fillText('Fase Concluída! Avançando...', W / 2, H / 2);
+      ctx.textAlign = 'left';
+      if (G.tick % 180 === 0) {
+        G.phase++;
+        if (G.phase >= PHASES.length) setGameState('victory');
+        else startPhase();
+      }
+    }
+  } else {
+    // Fundo animado nas telas de menu
+    ctx.fillStyle = '#0a1628';
+    ctx.fillRect(0, 0, W, H);
+    drawMenuBg();
+  }
+
+  G.prevKeys = { ...G.keys };
+  requestAnimationFrame(gameLoop);
+}
+
+function drawMenuBg() {
+  const t = Date.now() / 1000;
+  // Estrelas
+  ctx.fillStyle = '#ffffff';
+  for (let i = 0; i < 60; i++) {
+    const sx = (i * 137.5 + 50) % W;
+    const sy = (i * 73.1 + 30) % (H * 0.7);
+    ctx.globalAlpha = 0.3 + 0.4 * Math.sin(t * 2 + i);
+    ctx.fillRect(sx, sy, 2, 2);
+  }
+  ctx.globalAlpha = 1;
+  // Plantas decorativas
+  ctx.fillStyle = '#2E7D32';
+  for (let i = 0; i < 8; i++) {
+    const px = i * 110 + 40;
+    ctx.fillRect(px, H - 40, 6, 30);
+    ctx.beginPath();
+    ctx.arc(px + 3, H - 60, 18, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = '#388E3C';
+  ctx.fillRect(0, H - 40, W, 40);
+}
+
+// ── Inputs ────────────────────────────────────────────────────
+document.addEventListener('keydown', e => { G.keys[e.key] = true; });
+document.addEventListener('keyup', e => { G.keys[e.key] = false; });
+
+// ── Botões ────────────────────────────────────────────────────
+document.getElementById('btn-start').addEventListener('click', () => {
+  G.phase = 0; G.lives = 3; G.score = 0;
+  setGameState('phaseIntro');
+});
+document.getElementById('btn-phase-start').addEventListener('click', () => beginPlaying());
+document.getElementById('btn-boss-start').addEventListener('click', () => beginPlaying());
+document.getElementById('btn-restart').addEventListener('click', () => restartGame());
+document.getElementById('btn-victory-restart').addEventListener('click', () => restartGame());
+
+// ── Inicia ───────────────────────────────────────────────────
+setGameState('start');
+gameLoop();
